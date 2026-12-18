@@ -26,6 +26,15 @@ AI_MAX_SCORE_WITHOUT_EVIDENCE = 40
 MIN_TOKEN_LEN = 4
 PARTIAL_WORDS = {"anticipo", "parcial", "senal", "provision", "adelanto", "plazo"}
 PARTIAL_PHRASES = ("a cuenta", "pago cuenta", "entrega cuenta")
+# Remesas (adeudos SEPA, recibos domiciliados, órdenes de pago): un movimiento del banco
+# que junta facturas de varias empresas y cuyo concepto no nombra a ninguna.
+REMESA_WORDS = ("remesa", "adeudos directos", "sepa direct debit", "core direct debit",
+                "recibos domiciliados", "orden de pago", "ordenes de pago")
+REMESA_MAX_ITEMS = 40  # facturas como máximo en una remesa
+REMESA_MAX_CANDIDATES = 40  # apuntes abiertos que se prueban, los más cercanos en fecha
+REMESA_DAYS_BEFORE = 120  # vencimientos hasta 120 días antes del movimiento…
+REMESA_DAYS_AFTER = 20  # …y hasta 20 días después (remesas que se cargan antes de vencer)
+DIRECT_DEBIT_HINTS = ("debit", "adeudo", "domicili", "recibo", "sepa dd", "remesa")
 STOP_WORDS = {
     "transferencia", "transferenci", "traspaso", "adeudo", "recibo", "cargo", "abono",
     "pago", "cobro", "factura", "fra", "sociedad", "limitada", "anonima", "espana",
@@ -52,6 +61,15 @@ def _partial_hint(text):
     norm = _norm(text)
     words = set(re.split(r"[^a-z0-9]+", norm))
     return bool(words & PARTIAL_WORDS) or any(ph in norm for ph in PARTIAL_PHRASES)
+
+
+def _remesa_hint(text):
+    """¿El concepto es el abono o el cargo de una remesa (adeudos SEPA, recibos…)?
+    Las liquidaciones de gastos de la remesa no cuentan: son la comisión del banco."""
+    norm = " ".join(re.split(r"[^a-z0-9]+", _norm(text)))
+    if norm.startswith("liquidacion") or " liquidacion remesa" in " " + norm:
+        return False
+    return any(w in norm for w in REMESA_WORDS)
 
 
 def _compact(text):
@@ -417,6 +435,195 @@ class CasacionBancariaWizard(models.TransientModel):
                 paired.add(p["st"].id)
             used.add(aml.id)
 
+    @api.model
+    def _is_direct_debit(self, aml):
+        """¿La factura se cobra o se paga domiciliada? Mira el modo de pago de
+        account_payment_mode (si está instalado) y el método de pago preferido."""
+        move = aml.move_id
+        texts = []
+        mode = "payment_mode_id" in move._fields and move.payment_mode_id
+        if mode:
+            texts.append(mode.name or "")
+            method = "payment_method_id" in mode._fields and mode.payment_method_id
+            if method:
+                texts += [method.code or "", method.name or ""]
+        pref = ("preferred_payment_method_line_id" in move._fields
+                and move.preferred_payment_method_line_id)
+        if pref:
+            texts += [pref.name or "", pref.code or ""]
+        norm = _norm(" ".join(texts))
+        return any(h in norm for h in DIRECT_DEBIT_HINTS)
+
+    @api.model
+    def _order_ref_match(self, st_text, order):
+        """¿El concepto del banco trae el número de la remesa (p. ej. PAY0312, 0312)?"""
+        st_compact = _compact(st_text)
+        st_numbers = {n.lstrip("0") for n in re.findall(r"\d+", st_text)}
+        for ref in filter(None, {order.name, getattr(order, "reference", False)}):
+            ref_c = _compact(ref)
+            digits = re.sub(r"\D", "", ref).lstrip("0")
+            if (len(ref_c) >= 5 and ref_c in st_compact) or (
+                len(digits) >= 3 and digits in st_numbers
+            ):
+                return ref
+        return False
+
+    def _order_options(self, st, st_text, amount, tol):
+        """Remesas de Odoo (account_payment_order): si el concepto trae el número de una
+        remesa, o su total coincide con el movimiento, se proponen sus apuntes.
+
+        Sirven los apuntes de las facturas de la remesa si siguen abiertos o, si la
+        remesa ya generó sus asientos (cuenta puente), los apuntes abiertos de esos
+        asientos."""
+        if "account.payment.order" not in self.env:
+            return []
+        Order = self.env["account.payment.order"]
+        currency = self.company_id.currency_id
+        AML = self.env["account.move.line"]
+        orders = Order.search([
+            ("company_id", "=", self.company_id.id),
+            ("payment_type", "=", "inbound" if amount > 0 else "outbound"),
+            ("state", "not in", ("draft", "cancel")),
+        ])
+        is_remesa = _remesa_hint(st_text)
+        options = []
+        for order in orders:
+            ref = self._order_ref_match(st_text, order)
+            if not ref and not is_remesa:
+                continue
+
+            def open_line(m):
+                return (not m.reconciled and m.account_id.reconcile
+                        and not currency.is_zero(m.amount_residual)
+                        and m.amount_residual * amount > 0)
+
+            amls = order.payment_line_ids.move_line_id.filtered(open_line)
+            if not amls:
+                moves = self.env["account.move"]
+                for fname in ("move_ids", "payment_ids"):
+                    if fname in order._fields:
+                        recs = order[fname]
+                        moves |= recs if recs._name == "account.move" else recs.move_id
+                amls = moves.line_ids.filtered(
+                    lambda m: open_line(m) and m.account_id.account_type not in (
+                        "asset_receivable", "liability_payable", "asset_cash"))
+            if not amls:
+                continue
+            diff = currency.round(amount - sum(amls.mapped("amount_residual")))
+            if abs(diff) > tol + 0.005:
+                continue
+            if ref:
+                score = 95
+                reason = _("número de remesa %(ref)s en el concepto: %(n)s apuntes",
+                           ref=ref, n=len(amls))
+            else:
+                score = 75
+                reason = _("importe igual al total de la remesa %(ref)s (%(n)s apuntes)",
+                           ref=order.name, n=len(amls))
+            if not currency.is_zero(diff):
+                score -= 5
+                reason += _("; diferencia %s dentro del margen",
+                            formatLang(self.env, diff, currency_obj=currency))
+            options.append({"amls": amls, "kind": "remesa", "score": score,
+                            "reason": reason, "diff": diff, "by_ref": bool(ref)})
+        if len(options) > 1:
+            for opt in options:
+                if not opt["by_ref"]:
+                    opt["score"] -= 15
+        return options
+
+    def _remesa_options(self, st, st_text, amount, tol, all_amls):
+        """Remesa: facturas de varias empresas que juntas suman el movimiento.
+
+        Solo se buscan si el concepto es de remesa. Cobros (importe > 0): clientes;
+        pagos (importe < 0): proveedores. Se prueban primero las facturas domiciliadas
+        y, si no sale ninguna combinación, todas. Las combinaciones equivalentes (mismas
+        empresas e importes, distintas facturas) se agrupan quedándose con las facturas
+        más antiguas, que son las que el banco lleva antes en la remesa.
+        """
+        if not _remesa_hint(st_text):
+            return []
+        account_type = "asset_receivable" if amount > 0 else "liability_payable"
+
+        def in_window(m):
+            days = (st.date - (m.date_maturity or m.date)).days
+            return -REMESA_DAYS_AFTER <= days <= REMESA_DAYS_BEFORE
+
+        cands = all_amls.filtered(
+            lambda m: m.move_id != st.move_id
+            and m.account_id.account_type == account_type
+            and m.partner_id
+            and m.amount_residual * amount > 0
+            and abs(m.amount_residual) <= abs(amount) + tol
+            and in_window(m)
+        ).sorted(lambda m: abs((st.date - (m.date_maturity or m.date)).days))
+        cands = cands[:REMESA_MAX_CANDIDATES]
+        if not cands:
+            return []
+        debit = cands.filtered(self._is_direct_debit)
+        combos, only_debit = [], False
+        if debit:
+            combos = self._subset_sums(debit, amount, tol, REMESA_MAX_ITEMS)
+            only_debit = bool(combos)
+        if not combos:
+            combos = self._subset_sums(cands, amount, tol, REMESA_MAX_ITEMS)
+        if not combos:
+            return []
+
+        # Agrupar combinaciones equivalentes: mismas empresas con los mismos importes.
+        groups = {}
+        for combo in combos:
+            key = tuple(sorted(
+                (a.partner_id.commercial_partner_id.id, round(a.amount_residual, 2))
+                for a in combo))
+            age = sum((st.date - (a.date_maturity or a.date)).days for a in combo)
+            if key not in groups or age > groups[key][0]:
+                groups[key] = (age, combo, groups.get(key, (0, None, 0))[2] + 1)
+            else:
+                groups[key] = (groups[key][0], groups[key][1], groups[key][2] + 1)
+
+        currency = self.company_id.currency_id
+        options = []
+        distinct = len(groups)
+        for _age, combo, n_equiv in groups.values():
+            partners = combo.partner_id.commercial_partner_id
+            residual = sum(combo.mapped("amount_residual"))
+            diff = currency.round(amount - residual)
+            score = 45
+            reasons = [_("remesa: %(n)s facturas de %(p)s empresas suman el importe",
+                         n=len(combo), p=len(partners))]
+            if distinct == 1:
+                score += 20
+                reasons.append(_("única combinación posible"))
+            else:
+                score -= 5 * min(distinct - 1, 5)
+                reasons.append(_("%s combinaciones posibles; revisar", distinct))
+            if n_equiv > 1:
+                reasons.append(_("hay facturas iguales: elegidas las más antiguas"))
+            if only_debit or all(self._is_direct_debit(a) for a in combo):
+                score += 15
+                reasons.append(_("todas domiciliadas"))
+            days = [(st.date - (a.date_maturity or a.date)).days for a in combo]
+            if all(-5 <= d <= 45 for d in days):
+                score += 10
+                reasons.append(_("vencimientos cercanos al banco"))
+            refs = [r for r in (self._ref_match(st_text, a) for a in combo) if r]
+            if refs:
+                score += 10
+                reasons.append(_("referencias %s", ", ".join(refs)))
+            if not currency.is_zero(diff):
+                score -= 5
+                reasons.append(_("diferencia %s dentro del margen",
+                                 formatLang(self.env, diff, currency_obj=currency)))
+            options.append({
+                "amls": combo,
+                "kind": "remesa",
+                "score": max(0, min(100, score)),
+                "reason": ", ".join(reasons),
+                "diff": diff,
+            })
+        return options
+
     def action_search(self):
         self.ensure_one()
         self.line_ids.unlink()
@@ -470,6 +677,13 @@ class CasacionBancariaWizard(models.TransientModel):
                     for combo in self._subset_sums(amls, amount, tol, max_items):
                         p["options"].append(
                             self._option(st, st_text, combo, "varias", amount))
+            # Remesa: aunque haya un apunte suelto con el mismo importe, el concepto dice
+            # que el banco junta varias facturas; las opciones compiten por puntuación.
+            # Si Odoo tiene la remesa (número en el concepto o mismo total), manda ella;
+            # si no, se buscan combinaciones de facturas de varias empresas.
+            order_opts = self._order_options(st, st_text, amount, tol)
+            p["options"] += order_opts or self._remesa_options(
+                st, st_text, amount, tol, all_amls)
             p["options"].sort(key=lambda o: (-o["score"], sum(
                 abs((st.date - (a.date_maturity or a.date)).days) for a in o["amls"])))
             p["scored"] = [(o["amls"], o["score"], o["reason"])
@@ -621,9 +835,10 @@ class CasacionBancariaWizard(models.TransientModel):
         summary = [
             _("Movimientos bancarios pendientes revisados: %s", len(st_lines)),
             _("Con propuesta: %(n)s (exactas %(e)s, con margen %(t)s, varias facturas "
-              "%(v)s, parciales %(p)s, restos %(r)s)",
+              "%(v)s, remesas %(rm)s, parciales %(p)s, restos %(r)s)",
               n=sum(counts.values()), e=counts["exacto"], t=counts["tolerancia"],
-              v=counts["varias"], p=counts["parcial"], r=counts["resto"]),
+              v=counts["varias"], rm=counts["remesa"], p=counts["parcial"],
+              r=counts["resto"]),
             _("Sin ninguna propuesta: %s", without),
             _("Margen de error: %s", company._casacion_tolerance_label()),
         ]
@@ -902,6 +1117,7 @@ class CasacionBancariaWizardLine(models.TransientModel):
             ("exacto", "Exacto"),
             ("tolerancia", "Con margen"),
             ("varias", "Varias facturas"),
+            ("remesa", "Remesa"),
             ("parcial", "Parcial"),
             ("resto", "Resto"),
             ("nocasa", "No cuadra"),

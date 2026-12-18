@@ -27,3 +27,11 @@ Probar primero en una BD desechable y borrarla al terminar.
 - Contabilidad → Contabilidad → **Casación bancaria automática**: diarios, fechas de movimientos bancarios y de apuntes (vacías = todas), umbral de confianza para marcar, usar ChatGPT y versión del prompt.
 - Ajustes → Facturación → **Casación bancaria automática (ChatGPT)**: clave API, modelo (por defecto `gpt-4o-mini`) y URL base.
 - Facturación → Configuración → **Prompts IA de casación bancaria**: versiones del prompt. La versión en uso no se edita: «Nueva versión», editar la copia y «Usar esta versión». Para volver atrás se activa una versión anterior.
+
+## Remesas (19.0.1.3.0)
+
+Un abono o cargo de remesa (adeudos SEPA, recibos domiciliados, órdenes de pago) junta facturas de varias empresas y su concepto no nombra a ninguna. Si el concepto es de remesa:
+
+- Con `account_payment_order` instalado: si el concepto trae el número de una remesa de Odoo (p. ej. `PAY0312`), se proponen sus apuntes (confianza 95). Si no trae el número pero el total de una remesa abierta coincide, se propone esa remesa (75).
+- Si no, se buscan combinaciones de facturas abiertas de cualquier empresa (clientes si es un cobro, proveedores si es un pago) que sumen el importe, con vencimiento entre 20 días después y 120 antes del movimiento (máx. 40 facturas). Primero las domiciliadas; las combinaciones equivalentes (mismas empresas e importes) se quedan con las facturas más antiguas, y si hay varias distintas baja la confianza.
+- Las «liquidaciones» de la remesa (comisión del banco) no se tratan como remesa.

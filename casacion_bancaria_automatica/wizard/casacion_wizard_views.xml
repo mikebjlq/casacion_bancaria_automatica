@@ -74,7 +74,7 @@
                                    context="{'casacion_display': True}"/>
                             <field name="match_type" readonly="1" widget="badge"
                                    decoration-success="match_type == 'exacto'"
-                                   decoration-info="match_type in ('varias', 'resto')"
+                                   decoration-info="match_type in ('varias', 'remesa', 'resto')"
                                    decoration-warning="match_type in ('tolerancia', 'parcial')"
                                    decoration-danger="match_type == 'nocasa'"/>
                             <field name="difference" readonly="1" optional="show"
