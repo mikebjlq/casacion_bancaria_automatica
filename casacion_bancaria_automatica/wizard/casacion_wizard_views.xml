@@ -55,7 +55,7 @@
                               decoration-success="state == 'conciliado'"
                               decoration-danger="state == 'error'"
                               decoration-warning="state == 'pendiente' and candidate_count &gt; 1"
-                              decoration-muted="state == 'pendiente' and not move_line_id">
+                              decoration-muted="state == 'pendiente' and not move_line_id and not account_id">
                             <field name="selected" widget="boolean_toggle" readonly="state != 'pendiente'"/>
                             <field name="st_date" readonly="1"/>
                             <field name="st_journal_id" readonly="1" optional="hide"/>
@@ -74,7 +74,7 @@
                                    context="{'casacion_display': True}"/>
                             <field name="match_type" readonly="1" widget="badge"
                                    decoration-success="match_type == 'exacto'"
-                                   decoration-info="match_type in ('varias', 'remesa', 'resto')"
+                                   decoration-info="match_type in ('varias', 'remesa', 'resto', 'prestamo')"
                                    decoration-warning="match_type in ('tolerancia', 'parcial')"
                                    decoration-danger="match_type == 'nocasa'"/>
                             <field name="difference" readonly="1" optional="show"
@@ -82,6 +82,8 @@
                             <field name="aml_maturity" readonly="1" optional="show"/>
                             <field name="aml_partner_id" readonly="1" optional="show"/>
                             <field name="aml_account_id" readonly="1" optional="hide"/>
+                            <field name="account_id" readonly="1" optional="show"
+                                   invisible="not account_id"/>
                             <field name="score" readonly="1" widget="progressbar"/>
                             <field name="source" readonly="1" optional="show"/>
                             <field name="reason" readonly="1" optional="show"/>

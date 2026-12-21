@@ -34,6 +34,12 @@ REMESA_MAX_ITEMS = 40  # facturas como máximo en una remesa
 REMESA_MAX_CANDIDATES = 40  # apuntes abiertos que se prueban, los más cercanos en fecha
 REMESA_DAYS_BEFORE = 120  # vencimientos hasta 120 días antes del movimiento…
 REMESA_DAYS_AFTER = 20  # …y hasta 20 días después (remesas que se cargan antes de vencer)
+# Cuotas de préstamos y créditos: el cargo del banco va contra la deuda con la entidad.
+LOAN_PHRASES = ("amortizacion de prestamo", "amortizacion prestamo", "amortizacion de credito",
+                "amortizacion credito", "amortizacion de prestamo/credito", "cuota de prestamo",
+                "cuota prestamo", "cuota de credito", "recibo prestamo", "cargo por amortizacion")
+LOAN_ACCOUNT_PREFIXES = ("520", "170")  # PGC: deudas con entidades de crédito (c/p y l/p)
+LOAN_ACCOUNT_EXCLUDED = ("5208", "5209")  # descuento de efectos, no son préstamos
 DIRECT_DEBIT_HINTS = ("debit", "adeudo", "domicili", "recibo", "sepa dd", "remesa")
 STOP_WORDS = {
     "transferencia", "transferenci", "traspaso", "adeudo", "recibo", "cargo", "abono",
@@ -70,6 +76,12 @@ def _remesa_hint(text):
     if norm.startswith("liquidacion") or " liquidacion remesa" in " " + norm:
         return False
     return any(w in norm for w in REMESA_WORDS)
+
+
+def _loan_hint(text):
+    """¿El concepto es la cuota (amortización) de un préstamo o crédito?"""
+    norm = " ".join(re.split(r"[^a-z0-9/]+", _norm(text)))
+    return any(ph in norm for ph in LOAN_PHRASES)
 
 
 def _compact(text):
@@ -624,6 +636,63 @@ class CasacionBancariaWizard(models.TransientModel):
             })
         return options
 
+    def _loan_accounts(self):
+        """Cuentas de préstamos con entidades de crédito de la empresa y su saldo acreedor."""
+        Account = self.env["account.account"].with_company(self.company_id)
+        accounts = Account.search([
+            ("company_ids", "in", self.company_id.id),
+            ("active", "=", True),
+            "|", ("code", "=like", LOAN_ACCOUNT_PREFIXES[0] + "%"),
+            ("code", "=like", LOAN_ACCOUNT_PREFIXES[1] + "%"),
+        ]).filtered(lambda a: not a.code.startswith(LOAN_ACCOUNT_EXCLUDED))
+        if not accounts:
+            return []
+        groups = self.env["account.move.line"]._read_group(
+            [("company_id", "=", self.company_id.id), ("parent_state", "=", "posted"),
+             ("account_id", "in", accounts.ids)],
+            ["account_id"], ["balance:sum"])
+        currency = self.company_id.currency_id
+        # Corto plazo (520) antes que largo (170).
+        return sorted(
+            [(acc, currency.round(-bal)) for acc, bal in groups
+             if currency.compare_amounts(-bal, 0) > 0],
+            key=lambda x: (not x[0].code.startswith("520"), x[0].code))
+
+    def _loan_option(self, st, st_text, amount, loan_left):
+        """Cargo por amortización de préstamo → cuenta de préstamo con saldo.
+
+        ``loan_left`` es {cuenta: saldo pendiente} y se va gastando en esta búsqueda,
+        para que dos cuotas no se apoyen en el mismo saldo.
+        """
+        currency = self.company_id.currency_id
+        if amount >= 0 or not loan_left or not _loan_hint(st_text):
+            return None
+        due = -amount
+        enough = [acc for acc, left in loan_left.items()
+                  if currency.compare_amounts(left, due) >= 0]
+        account = enough[0] if enough else max(loan_left, key=loan_left.get)
+        left = loan_left[account]
+        if currency.compare_amounts(left, 0) <= 0:
+            return None
+        if enough:
+            score = 85 if len(enough) == 1 else 65
+            reason = _("amortización de préstamo: %(acc)s tiene %(left)s pendientes; "
+                       "después quedan %(after)s",
+                       acc=account.display_name,
+                       left=formatLang(self.env, left, currency_obj=currency),
+                       after=formatLang(self.env, left - due, currency_obj=currency))
+            if len(enough) > 1:
+                reason += _(" (hay %s cuentas de préstamo con saldo; revisar)", len(enough))
+        else:
+            score = 30
+            reason = _("amortización de préstamo, pero %(acc)s solo tiene %(left)s pendientes "
+                       "(¿intereses en la cuota?); revisar",
+                       acc=account.display_name,
+                       left=formatLang(self.env, left, currency_obj=currency))
+        loan_left[account] = currency.round(left - due)
+        return {"amls": self.env["account.move.line"], "kind": "prestamo", "score": score,
+                "reason": reason, "diff": 0.0, "account": account}
+
     def action_search(self):
         self.ensure_one()
         self.line_ids.unlink()
@@ -643,6 +712,7 @@ class CasacionBancariaWizard(models.TransientModel):
                 by_partner[aml.partner_id.commercial_partner_id.id] |= aml
         partners = self.env["res.partner"].browse(list(by_partner))
         max_items = max(1, company.casacion_max_invoices or 1)
+        loan_left = dict(self._loan_accounts())
 
         # 1) Opciones por movimiento: exactas, con margen y varias facturas.
         proposals = []
@@ -684,10 +754,16 @@ class CasacionBancariaWizard(models.TransientModel):
             order_opts = self._order_options(st, st_text, amount, tol)
             p["options"] += order_opts or self._remesa_options(
                 st, st_text, amount, tol, all_amls)
+            loan = self._loan_option(st, st_text, amount, loan_left)
             p["options"].sort(key=lambda o: (-o["score"], sum(
                 abs((st.date - (a.date_maturity or a.date)).days) for a in o["amls"])))
             p["scored"] = [(o["amls"], o["score"], o["reason"])
                            for o in p["options"] if o["kind"] == "exacto"]
+            if loan:
+                # El concepto dice que es la cuota de un préstamo: va primero y sin IA
+                # (un apunte con el mismo importe sería casualidad).
+                p["options"].insert(0, loan)
+                p["scored"] = []
             proposals.append(p)
 
         ai_error = False
@@ -823,6 +899,7 @@ class CasacionBancariaWizard(models.TransientModel):
                 "move_line_id": chosen and chosen["amls"][:1].id,
                 "move_line_ids": [(6, 0, chosen["amls"].ids if chosen else [])],
                 "match_type": chosen and chosen["kind"],
+                "account_id": chosen and chosen.get("account") and chosen["account"].id,
                 "difference": chosen and chosen["diff"] or 0.0,
                 "selected": bool(chosen) and not ai_rejected and score >= self.min_score,
                 "score": score,
@@ -835,9 +912,9 @@ class CasacionBancariaWizard(models.TransientModel):
         summary = [
             _("Movimientos bancarios pendientes revisados: %s", len(st_lines)),
             _("Con propuesta: %(n)s (exactas %(e)s, con margen %(t)s, varias facturas "
-              "%(v)s, remesas %(rm)s, parciales %(p)s, restos %(r)s)",
+              "%(v)s, remesas %(rm)s, préstamos %(pr)s, parciales %(p)s, restos %(r)s)",
               n=sum(counts.values()), e=counts["exacto"], t=counts["tolerancia"],
-              v=counts["varias"], rm=counts["remesa"], p=counts["parcial"],
+              v=counts["varias"], rm=counts["remesa"], pr=counts["prestamo"], p=counts["parcial"],
               r=counts["resto"]),
             _("Sin ninguna propuesta: %s", without),
             _("Margen de error: %s", company._casacion_tolerance_label()),
@@ -1120,9 +1197,14 @@ class CasacionBancariaWizardLine(models.TransientModel):
             ("remesa", "Remesa"),
             ("parcial", "Parcial"),
             ("resto", "Resto"),
+            ("prestamo", "Préstamo"),
             ("nocasa", "No cuadra"),
         ],
         string="Tipo",
+    )
+    account_id = fields.Many2one(
+        "account.account", string="Cuenta del préstamo",
+        help="Cuotas de préstamo: el cargo del banco se lleva entero a esta cuenta.",
     )
     difference = fields.Monetary(
         string="Diferencia", currency_field="currency_id",
@@ -1156,6 +1238,8 @@ class CasacionBancariaWizardLine(models.TransientModel):
             if self.source and self.source != "unico":
                 self.reason = _("Elegido a mano")
                 self.source = False
+        elif self.match_type == "prestamo":
+            return
         else:
             self.move_line_ids = False
             self.match_type = False
@@ -1212,6 +1296,7 @@ class CasacionBancariaWizardLine(models.TransientModel):
         if aml not in self.candidate_ids:
             raise UserError(_("El apunte no es candidato de este movimiento."))
         previous = self.move_line_id
+        self.account_id = False
         others = self.wizard_id.line_ids.filtered(
             lambda line: line != self and line.state == "pendiente"
             and aml in line.move_line_ids
@@ -1260,6 +1345,8 @@ class CasacionBancariaWizardLine(models.TransientModel):
           la factura sigue abierta por el resto.
         """
         self.ensure_one()
+        if self.match_type == "prestamo":
+            return self._reconcile_loan()
         st = self.statement_line_id
         wizard = self.wizard_id
         company = wizard.company_id
@@ -1331,6 +1418,52 @@ class CasacionBancariaWizardLine(models.TransientModel):
                 "currency_amount": amount,
             })
             aux += 1
+        st.reconcile_data_info = st._recompute_suspense_line(data, aux, st.manual_reference)
+        if not st.reconcile_data_info.get("can_reconcile"):
+            raise UserError(_("Odoo no permite conciliar esta combinación."))
+        st.reconcile_bank_line()
+        st.invalidate_recordset(["is_reconciled"])
+        if not st.is_reconciled:
+            raise UserError(_("La conciliación no ha quedado completa."))
+
+
+    def _reconcile_loan(self):
+        """Cuota de préstamo: todo el cargo contra la cuenta del préstamo."""
+        self.ensure_one()
+        st = self.statement_line_id
+        currency = self.wizard_id.company_id.currency_id
+        account = self.account_id
+        if not account:
+            raise UserError(_("Falta la cuenta del préstamo."))
+        if st.is_reconciled:
+            raise UserError(_("El movimiento bancario ya está conciliado."))
+        _liquidity, _suspense, other = st._seek_for_lines()
+        if other:
+            raise UserError(
+                _("El movimiento bancario ya tiene contrapartidas; concílielo a mano.")
+            )
+        info = st._default_reconcile_data()
+        data = [line for line in info["data"] if line["kind"] != "suspense"]
+        aux = info["reconcile_auxiliary_id"]
+        amount = -currency.round(sum(line["amount"] for line in data))
+        partner = st.partner_id
+        data.append({
+            "reference": "reconcile_auxiliary;%s" % aux,
+            "id": False,
+            "account_id": [account.id, account.display_name],
+            "partner_id": partner and [partner.id, partner.display_name] or False,
+            "date": fields.Date.to_string(st.date),
+            "name": st.payment_ref or st.name or "",
+            "amount": amount,
+            "net_amount": amount,
+            "debit": amount if amount > 0 else 0.0,
+            "credit": -amount if amount < 0 else 0.0,
+            "kind": "other",
+            "currency_id": currency.id,
+            "line_currency_id": currency.id,
+            "currency_amount": amount,
+        })
+        aux += 1
         st.reconcile_data_info = st._recompute_suspense_line(data, aux, st.manual_reference)
         if not st.reconcile_data_info.get("can_reconcile"):
             raise UserError(_("Odoo no permite conciliar esta combinación."))
